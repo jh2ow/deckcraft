@@ -306,6 +306,12 @@ fn report_launch_profile_error(error: &str) {
 pub(crate) const LOG_DIR: &str = "logs";
 
 fn main() -> eframe::Result {
+    // The AI Assistant's bridge (Claude Code starts this same executable as its MCP server): no
+    // window, no log; it only relays tool calls to the window that started the turn.
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args_os().nth(1).and_then(|a| a.into_string().ok()).as_deref() == Some(deckcraft_ui_egui::assistant::BRIDGE_FLAG) {
+        std::process::exit(deckcraft_ui_egui::assistant::run_bridge());
+    }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     let nightly = launch_profile::current().is_nightly();
     // Nightly session health: the record names this window's owner and survives an abnormal end.
@@ -472,6 +478,11 @@ fn main() -> eframe::Result {
                 }
             }
             let mut app = SlideApp::new(ctx, platform)?;
+            // The AI Assistant keeps its API key and model choice beside the other settings.
+            app.assistant.set_settings_dir(match &settings_location {
+                Location::Dir(dir) => Some(dir.clone()),
+                _ => None,
+            });
             // A nightly and a run without preferences let no agents into the window.
             if !nightly && let Location::Dir(dir) = &settings_location {
                 app.with_agents(agents_link(ctx, dir.clone(), control.port.is_some(), listening.as_ref()));
