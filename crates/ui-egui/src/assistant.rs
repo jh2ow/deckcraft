@@ -174,7 +174,7 @@ pub struct Assistant {
     /// Files attached to the next message.
     pending: Vec<attach::Attachment>,
     /// Where the pane was at the last paint: files dropped there are attached.
-    drop_rect: Option<egui::Rect>,
+    drop_rect: Option<(u64, egui::Rect)>,
     /// The file picker opened from "Attach files…", until it answers.
     pick: Option<craft::host::PickId>,
 }
@@ -487,13 +487,14 @@ impl Assistant {
 
     /// Starts a turn with the person's message and the files attached in the pane. When it can't
     /// start, the files stay attached and the reason is shown; the error says why.
-    pub fn send(&mut self, ctx: &egui::Context, text: String) -> Result<(), String> {
+    /// `origin` is the window or document the turn works on: the one in front when it starts.
+    pub fn send(&mut self, ctx: &egui::Context, text: String, origin: Option<u64>) -> Result<(), String> {
         let text = text.trim().to_string();
         if (text.is_empty() && self.pending.is_empty()) || self.busy() {
             return Err("Nothing to send.".into());
         }
         let files = std::mem::take(&mut self.pending);
-        let started = self.start_turn(ctx, &text, &files);
+        let started = self.start_turn(ctx, &text, &files, origin);
         if let Err(e) = &started {
             self.pending = files;
             self.transcript.push(Entry::Notice(e.clone()));
@@ -504,7 +505,7 @@ impl Assistant {
 
     /// Starts a turn with `text` and `files`. The message joins the conversation only once its
     /// thread runs; otherwise nothing changes and the error says why.
-    fn start_turn(&mut self, ctx: &egui::Context, text: &str, files: &[attach::Attachment]) -> Result<(), String> {
+    fn start_turn(&mut self, ctx: &egui::Context, text: &str, files: &[attach::Attachment], origin: Option<u64>) -> Result<(), String> {
         if self.busy() {
             return Err(tl!("The assistant is still answering the last message.").to_string());
         }
@@ -552,7 +553,7 @@ impl Assistant {
         }
         self.history = history;
         self.push_message(text, files.iter().map(|f| f.name.clone()).collect());
-        self.job = Some(Job { requests: req_rx, events: ev_rx, stop, origin: None });
+        self.job = Some(Job { requests: req_rx, events: ev_rx, stop, origin });
         self.stick_to_bottom = true;
         Ok(())
     }
@@ -642,9 +643,11 @@ pub fn poll(app: &mut SlideApp, ctx: &egui::Context) {
                     app.assistant.transcript.push(Entry::Notice(e));
                 }
                 if signed_out {
-                    // The pane shows the sign-in form again; the conversation stays.
+                    // The pane shows the sign-in form again; the conversation stays. The sign-in is
+                    // not looked for again until the person signs in: the CLI may still hand out
+                    // the token the API just refused.
                     app.assistant.profile = None;
-                    app.assistant.checked = false;
+                    app.assistant.checked = true;
                 }
                 finished = true;
             }
@@ -747,8 +750,9 @@ pub fn pane(app: &mut SlideApp, ui: &mut Ui) {
         return;
     }
     let area = ui.available_rect_before_wrap();
-    app.assistant.drop_rect = Some(area);
-    if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+    app.assistant.drop_rect = Some((ctx.cumulative_frame_nr(), area));
+    // The pane says it takes the files only where a drop would be attached: over it.
+    if ctx.input(|i| !i.raw.hovered_files.is_empty() && i.pointer.latest_pos().is_some_and(|p| area.contains(p))) {
         ui.painter().rect_stroke(area, 10.0, egui::Stroke::new(2.0, ink.accent), egui::StrokeKind::Inside);
         ui.painter().text(
             area.center(),
@@ -793,7 +797,7 @@ pub fn pane(app: &mut SlideApp, ui: &mut Ui) {
         });
     if let Some(text) = suggestion {
         // Why it didn't start is shown in the conversation.
-        let _ = app.assistant.send(&ctx, text);
+        let _ = app.assistant.send(&ctx, text, Some(app.session.active_generation()));
     }
     ui.add_space(6.0);
     composer(app, ui, &ink, &ctx);
@@ -939,7 +943,8 @@ fn composer(app: &mut SlideApp, ui: &mut Ui, ink: &Ink, ctx: &egui::Context) {
     }
     if send {
         // The draft is cleared only once the message is on its way; otherwise it stays to retry.
-        if app.assistant.send(ctx, app.assistant.draft.clone()).is_ok() {
+        let origin = Some(app.session.active_generation());
+        if app.assistant.send(ctx, app.assistant.draft.clone(), origin).is_ok() {
             app.assistant.draft.clear();
         }
         frame.inner.request_focus();
@@ -1017,7 +1022,7 @@ pub fn ask(app: &mut SlideApp, ctx: &egui::Context, p: &Json) -> Result<Json, St
     }
     // This request's files only: none of the pane's attachments, and nothing kept if one fails.
     let attached = files.iter().map(|f| attach::load(std::path::Path::new(f))).collect::<Result<Vec<_>, _>>()?;
-    a.start_turn(ctx, &text, &attached)?;
+    a.start_turn(ctx, &text, &attached, Some(app.session.active_generation()))?;
     Ok(json!({"sent": true}))
 }
 
@@ -1061,12 +1066,17 @@ pub(crate) fn take_drops<T>(
             _ => {}
         }
     }
-    let over_pane = match (app.assistant.drop_rect, pointer) {
+    // The pane's place when it was last drawn, if that was the last frame: a pane left open in a
+    // view that doesn't show it (Slide Sorter) takes no files.
+    let shown = app.assistant.drop_rect.filter(|(frame, _)| ctx.cumulative_frame_nr().saturating_sub(*frame) <= 1).map(|(_, rect)| rect);
+    let over_pane = match (shown, pointer) {
         (Some(rect), Some(pos)) => rect.contains(pos),
-        // The pane isn't showing the conversation (a setup screen): the files open as usual.
+        // The pane isn't showing the conversation (a setup screen, or not drawn): the files open
+        // as usual.
         (None, _) => false,
-        // No pointer position during the drag: the open assistant takes the files.
-        (Some(_), None) => true,
+        // No pointer position during the drag (some platforms give none): the drop may be meant
+        // for the slide, so the files open as usual.
+        (Some(_), None) => false,
     };
     if !over_pane {
         return files;
@@ -1845,9 +1855,16 @@ fn cap(mut s: String) -> String {
 fn endpoint(base: &str) -> Result<String, String> {
     let base = base.trim().trim_end_matches('/');
     let lower = base.to_ascii_lowercase();
-    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
-        .iter()
-        .any(|p| lower.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+    // The host is all up to the path, and only a port may follow it: `user@host` is refused, so
+    // `http://localhost:80@example.com` doesn't pass for this computer.
+    let local = lower.strip_prefix("http://").is_some_and(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+            authority
+                .strip_prefix(host)
+                .is_some_and(|port| port.is_empty() || port.strip_prefix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        })
+    });
     if lower.starts_with("https://") || local {
         Ok(format!("{base}/v1/messages"))
     } else {
@@ -1896,7 +1913,9 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
+    // Named for this process: another instance saving at the same moment has its own file, and
+    // neither moves or removes the other's.
+    name.push(format!(".{}.new", std::process::id()));
     let temp = path.with_file_name(name);
     // A leftover from an interrupted write would keep its own permissions: start afresh.
     match std::fs::remove_file(&temp) {
@@ -2004,7 +2023,8 @@ mod tests {
         events.send(Event::Finished { history: Vec::new(), error: Some("refused".into()), signed_out: true }).expect("listening");
         poll(&mut app, &ctx);
         assert!(app.assistant.profile.is_none());
-        assert!(!app.assistant.checked, "the sign-in is looked for again");
+        app.assistant.check_sign_in();
+        assert!(app.assistant.check.is_none(), "the refused sign-in isn't taken up again by itself");
         assert!(matches!(app.assistant.transcript.first(), Some(Entry::User(_))));
     }
 
@@ -2025,6 +2045,7 @@ mod tests {
         let (mut app, ctx, _requests, _events) = app_with_job();
         app.assistant.job = None;
         app.assistant.saved_key = Some("test-key".into());
+        app.assistant.engine = Engine::Api;
         app.assistant.pending.push(attach::from_bytes("mine.txt", b"notes").expect("a text file"));
         let dir = std::env::temp_dir().join(format!("deckcraft-assistant-ask-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temporary folder");
@@ -2066,6 +2087,9 @@ mod tests {
         assert!(endpoint("http://127.0.0.1").is_ok());
         assert!(endpoint("http://example.com").is_err());
         assert!(endpoint("http://localhost.example.com").is_err());
+        assert!(endpoint("http://localhost:80@example.com").is_err());
+        assert!(endpoint("http://127.0.0.1@example.com/").is_err());
+        assert!(endpoint("http://[::1]:8080/proxy").is_ok());
     }
 
     /// Opening the assistant from Slide Sorter shows it: the pane needs Normal view.
@@ -2076,6 +2100,29 @@ mod tests {
         app.run("view.pane", json!({"pane": PANE})).expect("the pane opens");
         assert_eq!(app.ui.view, crate::ViewMode::Normal);
         assert_eq!(app.ui.pane.as_deref(), Some(PANE));
+    }
+
+    /// Only a drop over the pane as last drawn is attached: not one with no pointer position, nor
+    /// one on a pane that a view no longer draws (Slide Sorter keeps it open).
+    #[test]
+    fn only_drops_over_a_drawn_pane_are_attached() {
+        let (mut app, ctx, _requests, _events) = app_with_job();
+        app.assistant.saved_key = Some("test-key".into());
+        app.assistant.engine = Engine::Api;
+        app.ui.pane = Some(PANE.to_string());
+        let raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))], ..Default::default() };
+        let dropped = || vec![std::path::PathBuf::from("missing.txt")];
+        app.assistant.drop_rect = Some((ctx.cumulative_frame_nr(), egui::Rect::EVERYTHING));
+        // No pointer position came with the drop: the files open.
+        assert_eq!(take_drops(&mut app, &ctx, &egui::RawInput::default(), dropped(), |p| Some(p.clone())).len(), 1);
+        // Dropped over the pane drawn in this frame: the pane takes the drop.
+        assert!(take_drops(&mut app, &ctx, &raw, dropped(), |p| Some(p.clone())).is_empty());
+        // Two frames later without being drawn: the files open as usual.
+        for _ in 0..2 {
+            // Nothing takes in the uploads in a headless test.
+            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        }
+        assert_eq!(take_drops(&mut app, &ctx, &raw, dropped(), |p| Some(p.clone())).len(), 1);
     }
 
     fn shapes_on_current_slide(app: &SlideApp) -> usize {
